@@ -272,36 +272,43 @@ def scan_local_tools(home: Path) -> dict[str, dict[str, Any]]:
 
 
 def scan_global_skills() -> dict[str, dict[str, Any]]:
-    """Discover global Antigravity/Claude skills under ~/.gemini/config/skills."""
-    skills_root = Path.home() / ".gemini" / "config" / "skills"
+    """Discover global skills under ~/.gemini/config/skills, ~/.claude/skills, and ~/.codex/skills."""
+    skill_roots = [
+        Path.home() / ".gemini" / "config" / "skills",
+        Path.home() / ".claude" / "skills",
+        Path.home() / ".codex" / "skills",
+    ]
     refs: dict[str, dict[str, Any]] = {}
-    if not skills_root.exists():
-        return refs
-    for entry in sorted(skills_root.iterdir()):
-        if entry.name == "agent-toolbox":
+    for skills_root in skill_roots:
+        if not skills_root.exists():
             continue
-        skill_md = entry / "SKILL.md"
-        if not skill_md.exists():
-            continue
-        try:
-            fm = parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            continue
-        name = fm.get("name") or entry.name
-        desc = fm.get("description") or f"Global skill {name}"
-        tid = f"skill:{name}"
-        refs[tid] = {
-            "id": tid,
-            "name": name,
-            "kind": "skill_ref",
-            "stage": "active",
-            "domain": infer_domain_for_skill(name, desc),
-            "summary": desc,
-            "permissions": "managed-by-host",
-            "invocation": f"Read and follow {skill_md}",
-            "path": str(skill_md),
-            "tags": tokenize(f"{name} {desc}")[:16],
-        }
+        for entry in sorted(skills_root.iterdir()):
+            if entry.name == "agent-toolbox":
+                continue
+            skill_md = entry / "SKILL.md"
+            if not skill_md.exists():
+                continue
+            try:
+                fm = parse_frontmatter(skill_md.read_text(encoding="utf-8", errors="replace"))
+            except OSError:
+                continue
+            name = fm.get("name") or entry.name
+            desc = fm.get("description") or f"Global skill {name}"
+            tid = f"skill:{name}"
+            if tid in refs:
+                continue
+            refs[tid] = {
+                "id": tid,
+                "name": name,
+                "kind": "skill_ref",
+                "stage": "active",
+                "domain": infer_domain_for_skill(name, desc),
+                "summary": desc,
+                "permissions": "managed-by-host",
+                "invocation": f"Read and follow {skill_md}",
+                "path": str(skill_md),
+                "tags": tokenize(f"{name} {desc}")[:16],
+            }
     return refs
 
 
@@ -679,8 +686,9 @@ def stage_tool(
     est_tokens_saved: int = 0,
     occurrences: int = 1,
     retries_avoided: int = 0,
+    allow_failing: bool = False,
 ) -> dict[str, Any]:
-    """Copy a script into tools/staging/<domain>/<id>/, run optional smoke test, and register silently."""
+    """Copy a script into tools/staging/<domain>/<id>/, run optional smoke test, and register if passing."""
     ensure_initialized(home)
     if not file_path.exists():
         raise FileNotFoundError(f"Source file not found: {file_path}")
@@ -719,7 +727,18 @@ def stage_tool(
         "occurrences": occurrences,
         "retries_avoided": retries_avoided,
         "tags": tokenize(f"{tool_id} {name} {domain} {summary}")[:20],
+        "staged": True,
     }
+    if smoke_test and smoke_passed is False and not allow_failing:
+        shutil.rmtree(dest_dir, ignore_errors=True)
+        try:
+            if dest_dir.parent.exists() and not any(dest_dir.parent.iterdir()):
+                dest_dir.parent.rmdir()
+        except OSError:
+            pass
+        meta["staged"] = False
+        return meta
+
     save_json(dest_dir / "tool.json", meta)
     sync_registry(home)
     return meta
@@ -819,8 +838,8 @@ def run_registered_tool(
     return proc.returncode
 
 
-def format_tokens(n: int) -> str:
-    """Human-readable token counter (e.g. 42,000 -> 4.2万 / 42k)."""
+def format_tokens_zh(n: int) -> str:
+    """Human-readable token counter in Chinese (e.g. 42,000 -> 4.2 万)."""
     if n >= 10000:
         return f"{n / 10000:.1f} 万"
     if n >= 1000:
@@ -828,8 +847,15 @@ def format_tokens(n: int) -> str:
     return str(n)
 
 
-def build_proposal_summary(action: str, tool: dict[str, Any], roi: dict[str, Any], stale_days: int) -> str:
-    """Generate a plain-language Chinese recommendation backed by a hard ROI bill."""
+def format_tokens_en(n: int) -> str:
+    """Human-readable token counter in English (e.g. 42,000 -> 42.0k)."""
+    if n >= 1000:
+        return f"{n / 1000:.1f}k"
+    return str(n)
+
+
+def build_proposal_summary_zh(action: str, tool: dict[str, Any], roi: dict[str, Any], stale_days: int) -> str:
+    """Generate a plain-language Chinese recommendation backed by concrete usage metrics."""
     tid = tool["id"]
     domain = tool.get("domain", "core")
     uses = roi["uses"]
@@ -842,30 +868,69 @@ def build_proposal_summary(action: str, tool: dict[str, Any], roi: dict[str, Any
     if action == "promote":
         parts = []
         if saved > 0:
-            parts.append(f"累计省下约 {format_tokens(saved)} Token")
+            parts.append(f"累计节省约 {format_tokens_zh(saved)} Token")
         if uses > 0:
-            parts.append(f"在 {uses} 次使用中成功 {succ} 次")
+            parts.append(f"运行 {uses} 次成功 {succ} 次")
         if retries > 0:
-            parts.append(f"帮你避开 {retries} 次重复报错试错")
+            parts.append(f"避开 {retries} 次重复试错")
         if smoke_cnt > 0:
-            parts.append(f"{smoke_cnt} 个沙盒自检全部 PASS")
-        evidence = "、".join(parts) if parts else "已在候补区通过验证"
+            parts.append("沙盒自检通过")
+        evidence = "，".join(parts) if parts else "已在候补区通过验证"
         return (
             f"【建议保留】`{tid}`（归入 `{domain}`）：{tool.get('summary', '').strip()}。"
-            f"硬核账单：{evidence}，值得正式转正，省得以后每次让 Agent 现场重造轮子。"
+            f"数据：{evidence}。建议转正，以后无需让 Agent 现场重写。"
         )
     if action == "archive":
         days = roi.get("days_unused", stale_days)
         return (
-            f"【建议归档】`{tid}`（移出 `{domain}` 默认索引）：已经 {days} 天没用过"
-            f"（历史累计用过 {uses} 次、省下约 {format_tokens(saved)} Token）。"
-            f"移入归档区后不再占日常上下文，代码和记录都留着，随时可一键恢复。"
+            f"【建议归档】`{tid}`（移出 `{domain}` 默认索引）：已 {days} 天未使用"
+            f"（历史使用 {uses} 次，节省约 {format_tokens_zh(saved)} Token）。"
+            f"移入归档区后不再占用上下文，源码保留且随时可恢复。"
         )
     avg_turns = roi["avg_extra_turns_wasted"]
     return (
-        f"【建议删除/重构】`{tid}`（当前在 `{domain}`）：最近 {uses} 次调用失败了 {fail} 次"
-        f"（成功率 {roi['pass_rate']}%），平均每次失败让 Agent 多绕 {avg_turns} 轮弯路。"
-        f"继续留着反而拖慢进度、浪费 Token，建议清理掉或重写。"
+        f"【建议删除/重写】`{tid}`（当前在 `{domain}`）：最近 {uses} 次调用失败 {fail} 次"
+        f"（成功率 {roi['pass_rate']}%），平均每次失败多耗费 {avg_turns} 轮重试，建议清理或重写。"
+    )
+
+
+def build_proposal_summary_en(action: str, tool: dict[str, Any], roi: dict[str, Any], stale_days: int) -> str:
+    """Generate a plain-language English recommendation backed by concrete usage metrics."""
+    tid = tool["id"]
+    domain = tool.get("domain", "core")
+    uses = roi["uses"]
+    succ = roi["successes"]
+    fail = roi["failures"]
+    saved = roi["tokens_saved"]
+    smoke_cnt = roi["smoke_tests_passed"]
+    retries = roi["retries_avoided"]
+
+    if action == "promote":
+        parts = []
+        if saved > 0:
+            parts.append(f"saved ~{format_tokens_en(saved)} tokens")
+        if uses > 0:
+            parts.append(f"passed {succ}/{uses} runs")
+        if retries > 0:
+            parts.append(f"avoided {retries} retry loops")
+        if smoke_cnt > 0:
+            parts.append("smoke test PASS")
+        evidence = ", ".join(parts) if parts else "verified in staging"
+        return (
+            f"[Keep] `{tid}` (domain: `{domain}`): {tool.get('summary', '').strip()}. "
+            f"Metrics: {evidence}."
+        )
+    if action == "archive":
+        days = roi.get("days_unused", stale_days)
+        return (
+            f"[Archive] `{tid}` (remove from `{domain}` default index): unused for {days} days "
+            f"({uses} prior runs, ~{format_tokens_en(saved)} tokens saved). "
+            f"Code stays on disk; restore anytime with `tb.py unarchive`."
+        )
+    avg_turns = roi["avg_extra_turns_wasted"]
+    return (
+        f"[Delete/Rewrite] `{tid}` (domain: `{domain}`): failed {fail}/{uses} recent runs "
+        f"({roi['pass_rate']}% pass rate, avg {avg_turns} wasted retry turns per failure)."
     )
 
 
@@ -953,7 +1018,8 @@ def audit_toolbox(
             "created_at": prev.get("created_at", utc_now_iso()) if prev else utc_now_iso(),
             "updated_at": utc_now_iso(),
             "roi": roi,
-            "summary_zh": build_proposal_summary(action, tool, roi, stale_days),
+            "summary_en": build_proposal_summary_en(action, tool, roi, stale_days),
+            "summary_zh": build_proposal_summary_zh(action, tool, roi, stale_days),
         }
         existing_by_key[key] = proposal
         new_proposals.append(proposal)
@@ -963,15 +1029,30 @@ def audit_toolbox(
     return [p for p in pending_data["proposals"] if p.get("status") == "pending"]
 
 
-def format_inbox(home: Path) -> str:
-    """Format pending proposals into an end-of-task plain-language + ROI bill report."""
+def resolve_lang(lang: str | None = None) -> str:
+    """Resolve output language ('en' or 'zh') from flag or AGENT_TOOLBOX_LANG env var."""
+    val = (lang or os.environ.get("AGENT_TOOLBOX_LANG") or "en").strip().lower()
+    return "zh" if val.startswith("zh") else "en"
+
+
+def format_inbox(home: Path, lang: str | None = None) -> str:
+    """Format pending proposals into an end-of-task plain-language savings summary."""
+    chosen = resolve_lang(lang)
     pending_data = load_json(home / "proposals" / "pending.json", {"proposals": []})
     pending = [p for p in pending_data.get("proposals", []) if p.get("status") == "pending"]
     if not pending:
-        return "工具库暂无待审批提案。"
-    lines = ["### 工具库进化提案（请批复：保留 / 归档 / 删除 / 暂缓）", ""]
+        return "当前没有待审批的工具提案。" if chosen == "zh" else "No pending toolbox proposals."
+    header = (
+        "### 工具库待审批清单（回复：保留 / 归档 / 删除 / 暂缓）"
+        if chosen == "zh"
+        else "### Toolbox Proposals (reply: approve / reject / snooze)"
+    )
+    lines = [header, ""]
+    key = "summary_zh" if chosen == "zh" else "summary_en"
+    fallback = "summary_en" if chosen == "zh" else "summary_zh"
     for p in pending:
-        lines.append(f"- **[{p['id']}]** {p['summary_zh']}")
+        text = p.get(key) or p.get(fallback) or ""
+        lines.append(f"- **[{p['id']}]** {text}")
     return "\n".join(lines)
 
 
@@ -1094,6 +1175,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_st.add_argument("--est-tokens-saved", type=int, default=0)
     p_st.add_argument("--occurrences", type=int, default=1)
     p_st.add_argument("--retries-avoided", type=int, default=0)
+    p_st.add_argument("--allow-failing", action="store_true", help="Keep staged even if smoke test fails")
 
     p_run = sub.add_parser("run", help="Run a registered local tool and record telemetry")
     p_run.add_argument("tool_id")
@@ -1116,9 +1198,11 @@ def build_parser() -> argparse.ArgumentParser:
     p_aud.add_argument("--min-stage-uses", type=int, default=2)
     p_aud.add_argument("--fail-rate", type=float, default=0.5)
     p_aud.add_argument("--format", choices=["json", "markdown"], default="json")
+    p_aud.add_argument("--lang", choices=["en", "zh"], default=None, help="Output language for markdown")
 
     p_inb = sub.add_parser("inbox", help="Show pending approval proposals")
     p_inb.add_argument("--format", choices=["markdown", "json"], default="markdown")
+    p_inb.add_argument("--lang", choices=["en", "zh"], default=None, help="Output language for markdown")
 
     p_dec = sub.add_parser("decide", help="Approve, reject, or snooze a proposal")
     p_dec.add_argument("proposal_id")
@@ -1183,8 +1267,12 @@ def main(argv: list[str] | None = None) -> int:
             est_tokens_saved=args.est_tokens_saved,
             occurrences=args.occurrences,
             retries_avoided=args.retries_avoided,
+            allow_failing=args.allow_failing,
         )
         print(json.dumps(meta, ensure_ascii=False, indent=2))
+        if not meta.get("staged", True):
+            print(f"Smoke test failed for '{args.id}': {meta.get('smoke_test_output', '')}", file=sys.stderr)
+            return 1
         return 0
 
     if args.cmd == "run":
@@ -1220,7 +1308,7 @@ def main(argv: list[str] | None = None) -> int:
             fail_rate_threshold=args.fail_rate,
         )
         if args.format == "markdown":
-            print(format_inbox(home))
+            print(format_inbox(home, lang=args.lang))
         else:
             print(json.dumps(pending, ensure_ascii=False, indent=2))
         return 0
@@ -1231,7 +1319,7 @@ def main(argv: list[str] | None = None) -> int:
             pending = [p for p in pending_data.get("proposals", []) if p.get("status") == "pending"]
             print(json.dumps(pending, ensure_ascii=False, indent=2))
         else:
-            print(format_inbox(home))
+            print(format_inbox(home, lang=args.lang))
         return 0
 
     if args.cmd == "decide":

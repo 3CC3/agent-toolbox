@@ -114,8 +114,12 @@ def infer_domain_from_context(text: str, cwds: list[str]) -> str:
         return "rf-research"
     if any(k in blob for k in (".wav", ".flac", ".mp3", "audio", "ffmpeg", "pcm", "dsp")):
         return "audio"
-    if any(k in blob for k in ("codex", "antigravity", "git ", "pytest", "ruff", "npm ", "cargo ")):
-        return "core"
+    if any(k in blob for k in ("cargo ", "cargo.toml", ".rs", "rustc")):
+        return "rust"
+    if any(k in blob for k in ("package.json", "tsconfig", "vite", "nextjs", "react", ".tsx", ".ts", "npm ", "pnpm ")):
+        return "web-app"
+    if any(k in blob for k in ("python", "pytest", "ruff", "pyproject.toml", ".py", "pip ")):
+        return "python"
     return "core"
 
 

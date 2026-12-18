@@ -1,73 +1,130 @@
+**English** | [简体中文](./README.zh-CN.md)
+
 # agent-toolbox
 
-一个 **100% Local-First、零外部依赖** 的开源 AI Agent 个人动态工具库 Skill。
+**Stop paying your AI agents to rewrite the same helper scripts and hit the same errors every week.**
 
-让你的 **Antigravity / Codex / Claude Code** 多 Agent 团队越用越懂你：
-- **自动按项目切换知识域**：切到射频 EDA 项目只加载 `rf-eda + core`，切到音频项目只加载 `audio + core`，绝不串台浪费上下文。
-- **Coordinator → Worker 按需分发**：派活前只把 Top-K 最相关的工具注入子 Agent 任务书，干活途中缺工具再定向补领。
-- **两阶段后台轨迹挖矿（`miner.py --since 7d`）**：装完立刻零 Token 扫描本机历史对话与踩坑记录，自动提炼出带隔离沙盒测试的干净脚本。
-- **静默孵化 + 任务末尾大白话 ROI 账单审批**：平时零打扰，只在任务收尾时用大白话 + 真实省下的 Token / 成功率 / 避坑次数账单向你汇报。
+`agent-toolbox` is a **100% local, zero-dependency Python CLI + Agent Skill** for **Antigravity, Codex, and Claude Code** — built for both **solo coding sessions** and **multi-agent teams**.
+
+It scans your existing local agent logs (0 LLM tokens) to find where your agents burned tokens retrying the same broken commands or repeating the same ad-hoc scripts. Your coding agent turns those patterns into standalone scripts, verifies them with an isolated `/tmp` smoke test, injects **only the 2–5 tools relevant to the current project**, and gives you a plain-English savings summary before keeping, archiving, or deleting anything.
 
 ---
 
-## 60 秒上手：装完立刻从过去 7 天记录里挖出你的第一批工具
+## See What It Finds in 10 Seconds
+
+Run one read-only scan right after cloning (`miner.py --since 7d --top 5`). Here is what the actual Day-0 terminal output looks like:
+
+```markdown
+## Trace Mining Report (since 7d, sources: antigravity, codex, claude)
+Scanned 42 logs (1280 events, parse failures: 0).
+
+### 1. [retry_pitfall] `docker compose build --no-cache api` (domain: `core`)
+- Occurrences: 4 | Retries wasted: 3 | Real tokens burned: 28400 | Est. save/reuse: ~28400
+- Projects: /workspace/api-service
+- Snippet: `docker compose build --no-cache api`
+- Pitfall error: `failed to solve: cache mount id ... already in use`
+
+### 2. [repeated_pattern] `python -c [imports:json,pathlib|calls:loads,rglob]` (domain: `python`)
+- Occurrences: 5 | Retries wasted: 0 | Real tokens burned: 14200 | Est. save/reuse: ~2840
+- Projects: /workspace/data-pipeline, /workspace/ml-eval
+- Snippet: `python3 -c 'import json, pathlib; ...'`
+```
+
+**How those findings turn into permanent time-savers:**
+1. **Stage 1 (`miner.py`, 0 LLM tokens):** Flags wasted retry loops (`retry_pitfall`), cross-session scripts (`repeated_pattern`), and heavy file-read bursts (`mechanical_batch`).
+2. **Stage 2 (Your Agent + `tb.py stage`):** Writes a clean script and verifies it with `--smoke-test` inside an isolated `/tmp` sandbox. If the smoke test fails, staging aborts automatically.
+3. **End-of-task audit (`tb.py inbox`):** As tools run via `tb.py run`, real pass/fail counts and token estimates accumulate. Only when you check `inbox` (or at task completion) do you see a short report:
+
+```markdown
+### Toolbox Proposals (reply: approve / reject / snooze)
+
+- **[prop-promote-docker-clean-build]** [Keep] `docker-clean-build` (domain: `core`): Clean rebuild helper that avoids stale BuildKit cache locks. Metrics: saved ~28.4k tokens, passed 3/3 runs, avoided 3 retry loops, smoke test PASS.
+- **[prop-archive-old-csv-export]** [Archive] `old-csv-export` (remove from `python` default index): unused for 65 days (4 prior runs, ~6.2k tokens saved). Code stays on disk; restore anytime with `tb.py unarchive`.
+- **[prop-delete-flaky-log-grep]** [Delete/Rewrite] `flaky-log-grep` (domain: `core`): failed 3/4 recent runs (25.0% pass rate, avg 1.0 wasted retry turns per failure).
+```
+
+---
+
+## Is This For You?
+
+**Useful if:**
+- You jump across different codebases (e.g., Python APIs, web frontends, Rust, audio, EDA) and don't want 50 unrelated tools polluting your agent's context window.
+- You want a concrete audit of which commands burned tokens in retries this week, and a clean way to turn them into tested local scripts.
+- You run solo sessions or multi-agent teams and want each task/Worker to load only the 2–5 tools it actually needs.
+
+**Skip this if:**
+- You mostly ask one-off chat questions and rarely run coding agents against real repositories.
+
+---
+
+## Try It in 60 Seconds (0 API Keys, 0 `pip install`)
+
+Run these 3 commands right now on **your own** last 7 days of local logs (Python 3 stdlib only, read-only scan, secrets auto-redacted):
 
 ```bash
-# 1. 克隆开源仓库
+# 1. Clone the repo
 git clone https://github.com/3CC3/agent-toolbox.git ~/Projects/agent-toolbox
 
-# 2. 初始化你的个人工具库数据仓库（与引擎完全分离，默认 ~/Projects/personal-toolbox）
+# 2. Initialize your separate personal toolbox data repo (default: ~/Projects/personal-toolbox)
 python3 ~/Projects/agent-toolbox/scripts/tb.py init
 python3 ~/Projects/agent-toolbox/scripts/tb.py sync
 
-# 3. 零 Token 扫描你过去 7 天的 Antigravity / Codex / Claude Code 历史轨迹
+# 3. Scan your last 7 days of Antigravity / Codex / Claude Code logs (0 LLM tokens)
 python3 ~/Projects/agent-toolbox/scripts/miner.py --since 7d --top 5
 ```
 
-或者安装为 Skill 后，直接对你的 Agent 说一句：
-> **“用 agent-toolbox 挖一下我最近 7 天的对话记录，看看有什么值得沉淀成工具的。”**
+> **What `tb.py sync` indexes:** It discovers existing global skills in `~/.gemini/config/skills`, `~/.claude/skills`, and `~/.codex/skills` (plus Antigravity MCP schemas under `~/.gemini/`) into `registry.json` without moving or modifying any original files.
 
 ---
 
-## 接入主流 AI 编程工具
+## Hook It Into Your Agent (1 Command)
 
-### Antigravity
-```bash
-ln -s ~/Projects/agent-toolbox ~/.gemini/config/skills/agent-toolbox
-```
-可选：在 `~/.gemini/config/rules/agent-toolbox.md` 放入一行轻量触发规则，即可在复杂开发或多 Agent 协作时自动激活工具员。
+Symlink the directory so your coding agent loads `SKILL.md` natively:
 
-### Claude Code / Codex
-本仓库完全遵循标准 `SKILL.md` + `scripts/` 规范：
-- **Claude Code**：软链接至 `~/.claude/skills/agent-toolbox`。
-- **Codex CLI**：软链接至 `~/.codex/skills/agent-toolbox`。
+- **Antigravity:**
+  ```bash
+  ln -s ~/Projects/agent-toolbox ~/.gemini/config/skills/agent-toolbox
+  ```
+- **Claude Code:**
+  ```bash
+  ln -s ~/Projects/agent-toolbox ~/.claude/skills/agent-toolbox
+  ```
+- **Codex CLI:**
+  ```bash
+  ln -s ~/Projects/agent-toolbox ~/.codex/skills/agent-toolbox
+  ```
 
----
-
-## 核心设计原则
-
-1. **引擎与个人数据彻底解耦**：
-   - `agent-toolbox/` 只放开源引擎代码，**绝不存你的个人工具、日志或项目路径**。
-   - `~/Projects/personal-toolbox/`（可通过环境变量 `AGENT_TOOLBOX_HOME` 自定义）是你的私有 Git 仓库，托管你沉淀下来的 `active/`、`staging/`、`archive/` 工具与真实统计。
-2. **两阶段漏斗极度省 Token**：
-   - Stage 1（`miner.py`）纯 Python 确定性初筛，自动过滤 `ls`/`cat`/`git status` 等噪音，只抓 **踩坑重试链（`retry_pitfall`）**、**跨会话重复脚本（`repeated_pattern`）** 和 **高耗 Token 机械批处理（`mechanical_batch`）**，并脱敏所有密钥。
-   - Stage 2 由宿主 Agent 提炼成独立脚本并在隔离临时目录跑通 `--smoke-test` 后才进入 `staging/`。
-3. **基于硬核 ROI 账单的生命周期治理**：
-   - 试跑达标 → 建议转正（`promote`）
-   - 长期冷门（默认 60 天未用）→ 建议归档（`archive`，退出默认索引省上下文，随时可 `unarchive` 复活）
-   - 高失败率拖累 Agent → 建议删除/重构（`delete`）
+Then tell your agent:
+> **"Use agent-toolbox to mine my last 7 days of logs and stage any reusable scripts with smoke tests."**
 
 ---
 
-## 隐私与安全承诺
+## How It Works (4 Plain Rules)
 
-- **100% 本地运行，零网络上传**：所有对话轨迹扫描、工具执行、Token 统计均在本地完成。
-- **自动密钥脱敏**：`miner.py` 输出前自动将 `sk-...`、`AIza...`、`ghp_...`、`Bearer ...`、`password=...` 等敏感凭据替换为 `[REDACTED]`。
-- **权限标签强制声明**：每个工具必须标记 `read-only` / `no-network` / `workspace-write`。
+1. **Auto-sorted by project directory:**
+   `tb.py detect <project_dir>` inspects file extensions and markers (`pyproject.toml`, `package.json`, `Cargo.toml`, `.s2p`, `.wav`, etc.) and binds the project to `core` + its matching domain. Web tools never leak into Python/Rust repos.
+2. **Scoped dispatch (`tb.py query --format brief`):**
+   Solo agents or multi-agent Coordinators query `core` + the active project domain and inject only the top 2–5 matching tools (`--top 5`). Archived and unrelated-domain tools stay out of context.
+3. **Strict smoke-test gate (`tb.py stage`):**
+   Every candidate runs its `--smoke-test` inside a fresh `/tmp` directory before registration. Failing scripts are automatically removed and never enter `staging/` or `registry.json` (unless `--allow-failing` is passed explicitly).
+4. **Strict separation & privacy:**
+   Engine code lives here; your scripts, `telemetry/usage.jsonl`, and `proposals/pending.json` live separately in `~/Projects/personal-toolbox` (override via `AGENT_TOOLBOX_HOME`). `miner.py` scrubs `sk-...`, `AIza...`, `ghp_...`, `Bearer ...`, and `password=...` as `[REDACTED]` before printing.
 
-## 运行测试
+---
+
+## Everyday Commands
 
 ```bash
+# View pending keep/archive/delete proposals (use --lang zh for Chinese)
+python3 ~/Projects/agent-toolbox/scripts/tb.py inbox
+
+# Approve, reject, or snooze (14 days) a proposal
+python3 ~/Projects/agent-toolbox/scripts/tb.py decide <proposal_id> --action approve
+
+# Restore an archived tool back to active
+python3 ~/Projects/agent-toolbox/scripts/tb.py unarchive <tool_id>
+
+# Run the built-in unit tests
 python3 -m unittest discover -s ~/Projects/agent-toolbox/tests -v
 ```
 

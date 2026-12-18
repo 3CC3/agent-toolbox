@@ -54,19 +54,32 @@ class TestToolboxEngine(unittest.TestCase):
         )
         self.assertTrue(meta_rf["smoke_test_passed"])
 
-        # Stage failing smoke test check
+        # Failing smoke test must reject staging and clean up directory
         bad_script = Path(self.tmp.name) / "bad.py"
         bad_script.write_text("import sys\nsys.exit(1)\n", encoding="utf-8")
-        meta_bad = tb.stage_tool(
+        meta_rejected = tb.stage_tool(
+            self.home,
+            tool_id="rejected-helper",
+            name="Rejected Helper",
+            domain="rf-eda",
+            summary="Rejected tool for testing strict smoke test gate",
+            file_path=bad_script,
+            smoke_test='python3 "$TOOL_ENTRYPOINT"',
+        )
+        self.assertFalse(meta_rejected["smoke_test_passed"])
+        self.assertFalse(meta_rejected["staged"])
+        self.assertFalse((self.home / "tools" / "staging" / "rf-eda" / "rejected-helper").exists())
+        self.assertNotIn("rejected-helper", tb.load_json(self.home / "registry.json", {})["tools"])
+
+        # Stage a runtime-flaky script (no smoke test) to exercise delete proposal after 3 failures
+        tb.stage_tool(
             self.home,
             tool_id="broken-helper",
             name="Broken Helper",
             domain="rf-eda",
             summary="Broken tool for testing failure audit",
             file_path=bad_script,
-            smoke_test='python3 "$TOOL_ENTRYPOINT"',
         )
-        self.assertFalse(meta_bad["smoke_test_passed"])
 
         tb.stage_tool(
             self.home,
@@ -102,9 +115,18 @@ class TestToolboxEngine(unittest.TestCase):
         pending = tb.audit_toolbox(self.home, min_stage_uses=2)
         actions = {p["tool_id"]: p for p in pending}
         self.assertEqual(actions["s2p-kfactor-check"]["action"], "promote")
-        self.assertIn("硬核账单", actions["s2p-kfactor-check"]["summary_zh"])
+        self.assertIn("【建议保留】", actions["s2p-kfactor-check"]["summary_zh"])
+        self.assertIn("[Keep]", actions["s2p-kfactor-check"]["summary_en"])
         self.assertEqual(actions["broken-helper"]["action"], "delete")
         self.assertEqual(actions["broken-helper"]["roi"]["failures"], 3)
+
+        # Verify bilingual inbox formatting
+        inbox_en = tb.format_inbox(self.home, lang="en")
+        inbox_zh = tb.format_inbox(self.home, lang="zh")
+        self.assertIn("### Toolbox Proposals", inbox_en)
+        self.assertIn("[Keep]", inbox_en)
+        self.assertIn("### 工具库待审批清单", inbox_zh)
+        self.assertIn("【建议保留】", inbox_zh)
 
         # Approve promote -> moves to active
         tb.decide_proposal(self.home, actions["s2p-kfactor-check"]["id"], "approve")
@@ -232,6 +254,12 @@ class TestTraceMiner(unittest.TestCase):
         md = miner.format_markdown_report(res)
         self.assertNotIn("sk-1234567890abcdef123456", md)
         self.assertIn("[REDACTED]", md)
+
+        # Verify multi-language domain inference in miner
+        self.assertEqual(miner.infer_domain_from_context("python3 -c 'import json'", ["/workspace/data-pipeline"]), "python")
+        self.assertEqual(miner.infer_domain_from_context("npm run build", ["/workspace/web/package.json"]), "web-app")
+        self.assertEqual(miner.infer_domain_from_context("cargo test", ["/workspace/crate"]), "rust")
+        self.assertEqual(miner.infer_domain_from_context("docker compose build --no-cache api", ["/workspace/api"]), "core")
 
 
 if __name__ == "__main__":
